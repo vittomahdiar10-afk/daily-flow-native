@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val resolvedVersionCode = (System.getenv("APK_VERSION_CODE")?.toIntOrNull() ?: 2).coerceAtLeast(2)
+
 android {
     namespace = "io.github.vittomahdiar10.dailyflow"
     compileSdk = 34
@@ -11,16 +13,16 @@ android {
         applicationId = "io.github.vittomahdiar10.dailyflow"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = resolvedVersionCode
+        versionName = "2.0.0"
     }
 
     signingConfigs {
         create("release") {
             storeFile = file("release.keystore")
-            storePassword = "dailyflow2026"
-            keyAlias = "dailyflow"
-            keyPassword = "dailyflow2026"
+            storePassword = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "dailyflow2026"
+            keyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "dailyflow"
+            keyPassword = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "dailyflow2026"
         }
     }
 
