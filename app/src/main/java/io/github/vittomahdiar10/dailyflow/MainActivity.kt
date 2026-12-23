@@ -2,13 +2,18 @@ package io.github.vittomahdiar10.dailyflow
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -20,22 +25,43 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val APP_URL = "https://vittomahdiar10-afk.github.io/daily-flow-apk/"
+        private const val APP_HOST_PREFIX = "https://vittomahdiar10-afk.github.io/"
+        private const val PREFS_UI = "daily_flow_native_ui_v2"
+        private const val KEY_THEME_IS_LIGHT = "theme_is_light"
+        private const val KEY_THEME_BG_HEX = "theme_bg_hex"
+        private const val DEFAULT_LIGHT_BG = "#F6F5F2"
+        private const val DEFAULT_DARK_BG = "#12171D"
     }
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var showingErrorPage = false
     private var clearHistoryOnNextLoad = false
+    private var isMainPageLoaded = false
+    private var forceOfflineCacheLoad = false
+
+    private var currentIsLight = true
+    private var currentBgHex = DEFAULT_LIGHT_BG
+    private var lastNotifPermissionGranted = true
+
+    private var lastInsetTopCss = 0
+    private var lastInsetBottomCss = 0
+    private var lastInsetImeCss = 0
+
+    private var pendingNotificationChannel: String? = null
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -46,49 +72,49 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (::webView.isInitialized) {
-                webView.evaluateJavascript(
-                    "if(typeof window.__onNativeNotificationPermission==='function'){window.__onNativeNotificationPermission(${if (granted) "true" else "false"});}",
-                    null
-                )
-            }
+            lastNotifPermissionGranted = granted
+            notifyWebNotificationPermission(granted)
         }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // ثبت کانال‌های اعلان برنامه و درخواست مجوز نوتیفیکیشن در اندروید ۱۳ به بالا
-        ReminderScheduler.createNotificationChannels(this)
-        requestNotificationPermissionIfNeeded()
+        // بازیابی آخرین تم کاربر پیش از ساخت WebView برای حذف کامل فلش لحظه شروع
+        loadPersistedThemePreferences()
+        lastNotifPermissionGranted = checkNotificationPermission()
+        pendingNotificationChannel = mapNotificationChannelFromIntent(intent)
 
-        // فعال‌سازی تمام‌صفحه شفاف واقعی (True Edge-to-Edge) بدون هیچ نوار سفید یا مشکی
+        // ثبت کانال‌های اعلان بومی و درخواست مجوز اولیه روی اندروید ۱۳ به بالا
+        ReminderScheduler.createNotificationChannels(this)
+        requestNotificationPermissionIfNeeded(fromUserAction = false)
+
+        // فعال‌سازی Edge-to-Edge شفاف واقعی (نوار وضعیت و نوار ژست کاملاً شفاف)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
 
+        val initialBgColor = safeParseColor(currentBgHex, currentIsLight)
+        window.decorView.setBackgroundColor(initialBgColor)
+        applySystemBarAppearance(currentIsLight)
+
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#0b1012"))
+            setBackgroundColor(initialBgColor)
             overScrollMode = WebView.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
+            isHapticFeedbackEnabled = true
         }
         setContentView(webView)
 
-        val settings = webView.settings
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.databaseEnabled = true
-        settings.allowFileAccess = true
-        settings.allowContentAccess = true
-        settings.mediaPlaybackRequiresUserGesture = false
-        settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
-        settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
-
+        configureWebViewSettings(webView.settings)
+        setupWindowInsetsBridge()
         webView.addJavascriptInterface(NativeBridge(), "AndroidNative")
 
         webView.webViewClient = object : WebViewClient() {
@@ -97,7 +123,7 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 val url = request?.url?.toString() ?: return false
-                if (url.startsWith("https://vittomahdiar10-afk.github.io/")) {
+                if (url.startsWith(APP_HOST_PREFIX)) {
                     return false
                 }
                 return try {
@@ -108,18 +134,28 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                if (!showingErrorPage && url != null && url.startsWith(APP_URL)) {
+                    dispatchNativeInsetsToWeb()
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!showingErrorPage && url != null && url.startsWith(APP_URL)) {
-                    view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                    isMainPageLoaded = true
+                    forceOfflineCacheLoad = false
+                    view?.settings?.cacheMode = resolveSmartCacheMode()
                     if (clearHistoryOnNextLoad) {
                         clearHistoryOnNextLoad = false
                         view?.clearHistory()
                     }
+                    dispatchNativeInsetsToWeb()
+                    flushPendingNotificationChannel()
                 }
             }
 
-            @RequiresApi(Build.VERSION_CODES.M)
             override fun onReceivedError(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -128,24 +164,17 @@ class MainActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true) {
                     val code = error?.errorCode ?: -1
                     val desc = error?.description?.toString() ?: "ERR_CONNECTION_FAILED"
+                    // اگر به دلیل قطعی شبکه خطا خورد و هنوز کش آفلاین تست نشده، ابتدا کش محلی را امتحان کن
+                    if (!forceOfflineCacheLoad && !isNetworkAvailable()) {
+                        forceOfflineCacheLoad = true
+                        view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                        view?.loadUrl(APP_URL)
+                        return
+                    }
                     showGlassOfflineError(view, "$desc ($code)")
                 }
             }
 
-            @Suppress("DEPRECATION")
-            override fun onReceivedError(
-                view: WebView?,
-                errorCode: Int,
-                description: String?,
-                failingUrl: String?
-            ) {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-                    val desc = description ?: "ERR_CONNECTION_FAILED"
-                    showGlassOfflineError(view, "$desc ($errorCode)")
-                }
-            }
-
-            @RequiresApi(Build.VERSION_CODES.M)
             override fun onReceivedHttpError(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -168,10 +197,18 @@ class MainActivity : AppCompatActivity() {
                 this@MainActivity.filePathCallback = filePathCallback
                 return try {
                     val acceptTypes = fileChooserParams?.acceptTypes ?: emptyArray()
-                    val wantsJson = acceptTypes.any {
-                        it.contains("json", ignoreCase = true) || it.contains("text", ignoreCase = true)
+                    val wantsDocument = acceptTypes.any {
+                        it.contains("json", ignoreCase = true) ||
+                            it.contains("text", ignoreCase = true) ||
+                            it == "*/*"
                     }
-                    filePickerLauncher.launch(if (wantsJson) "*/*" else "image/*")
+                    val wantsImage = acceptTypes.any { it.contains("image", ignoreCase = true) }
+                    val mimeFilter = when {
+                        wantsDocument -> "*/*"
+                        wantsImage -> "image/*"
+                        else -> "*/*"
+                    }
+                    filePickerLauncher.launch(mimeFilter)
                     true
                 } catch (e: Exception) {
                     this@MainActivity.filePathCallback = null
@@ -199,30 +236,251 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
+            webView.settings.cacheMode = resolveSmartCacheMode()
             webView.loadUrl(APP_URL)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.resumeTimers()
+            if (!showingErrorPage) {
+                webView.settings.cacheMode = resolveSmartCacheMode()
+            }
+            ViewCompat.requestApplyInsets(webView)
+        }
+        // اگر کاربر از تنظیمات سیستم مجوز نوتیفیکیشن را تغییر داده، بلافاصله به لایه وب اطلاع بده
+        val nowGranted = checkNotificationPermission()
+        if (nowGranted != lastNotifPermissionGranted) {
+            lastNotifPermissionGranted = nowGranted
+            notifyWebNotificationPermission(nowGranted)
+        }
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        if (::webView.isInitialized) {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.removeJavascriptInterface("AndroidNative")
+            webView.stopLoading()
+            webView.webChromeClient = null
+            webView.destroy()
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val channelId = intent.getStringExtra(ReminderScheduler.EXTRA_CHANNEL_ID) ?: return
-        if (::webView.isInitialized && channelId == ReminderScheduler.CHANNEL_FOCUS) {
-            webView.evaluateJavascript(
-                "if(typeof window.__onNativeNotificationOpen==='function'){window.__onNativeNotificationOpen('focus');}",
-                null
-            )
+        val mappedChannel = mapNotificationChannelFromIntent(intent) ?: return
+        pendingNotificationChannel = mappedChannel
+        if (isMainPageLoaded && !showingErrorPage) {
+            flushPendingNotificationChannel()
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        if (::webView.isInitialized) {
+            webView.saveState(outState)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebViewSettings(settings: WebSettings) {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.allowFileAccess = true
+        settings.allowContentAccess = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.textZoom = 100
+        settings.builtInZoomControls = false
+        settings.displayZoomControls = false
+        settings.cacheMode = resolveSmartCacheMode()
+    }
+
+    private fun setupWindowInsetsBridge() {
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, windowInsets ->
+            val barsAndCutout = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            val density = max(1f, resources.displayMetrics.density)
+
+            val topCss = (barsAndCutout.top / density).roundToInt().coerceAtLeast(0)
+            val bottomCss = (barsAndCutout.bottom / density).roundToInt().coerceAtLeast(0)
+            val imeVisibleHeightPx = (imeInsets.bottom - barsAndCutout.bottom).coerceAtLeast(0)
+            val imeCss = if (imeInsets.bottom > barsAndCutout.bottom) {
+                (imeInsets.bottom / density).roundToInt().coerceAtLeast(0)
+            } else {
+                (imeVisibleHeightPx / density).roundToInt().coerceAtLeast(0)
+            }
+
+            val changed =
+                topCss != lastInsetTopCss ||
+                    bottomCss != lastInsetBottomCss ||
+                    imeCss != lastInsetImeCss
+
+            lastInsetTopCss = topCss
+            lastInsetBottomCss = bottomCss
+            lastInsetImeCss = imeCss
+
+            if (changed && !showingErrorPage) {
+                dispatchNativeInsetsToWeb()
+            }
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(webView)
+    }
+
+    private fun dispatchNativeInsetsToWeb() {
+        if (!::webView.isInitialized || showingErrorPage) return
+        val top = lastInsetTopCss
+        val bottom = lastInsetBottomCss
+        val ime = lastInsetImeCss
+        val script =
+            "(function(){window.__dfInitialNativeInsets={top:$top,bottom:$bottom,ime:$ime};" +
+                "if(typeof window.__applyNativeInsets==='function'){window.__applyNativeInsets($top,$bottom,$ime);}})();"
+        webView.evaluateJavascript(script, null)
+    }
+
+    private fun mapNotificationChannelFromIntent(intent: Intent?): String? {
+        val rawChannel = intent?.getStringExtra(ReminderScheduler.EXTRA_CHANNEL_ID) ?: return null
+        return when (rawChannel) {
+            ReminderScheduler.CHANNEL_FOCUS -> "focus"
+            ReminderScheduler.CHANNEL_DAILY -> "daily"
+            ReminderScheduler.CHANNEL_TASKS -> "tasks"
+            else -> null
+        }
+    }
+
+    private fun flushPendingNotificationChannel() {
+        val channel = pendingNotificationChannel ?: return
+        if (!::webView.isInitialized || showingErrorPage) return
+        pendingNotificationChannel = null
+        val script =
+            "(function(){window.__dfPendingNotificationChannel='$channel';" +
+                "if(typeof window.__onNativeNotificationOpen==='function'){" +
+                "window.__onNativeNotificationOpen('$channel');" +
+                "window.__dfPendingNotificationChannel=null;}})();"
+        webView.evaluateJavascript(script, null)
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun resolveSmartCacheMode(): Int {
+        // آنلاین: LOAD_DEFAULT تا Service Worker اتمی (sw.js) و version.json بدون تداخل کش WebView کار کنند
+        // آفلاین: LOAD_CACHE_ELSE_NETWORK برای اجرای تضمینی حتی در صورت نبود اینترنت
+        return if (isNetworkAvailable()) {
+            WebSettings.LOAD_DEFAULT
+        } else {
+            WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
+    }
+
+    private fun loadPersistedThemePreferences() {
+        val prefs = getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+        val systemNight =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val defaultLight = !systemNight
+        currentIsLight = prefs.getBoolean(KEY_THEME_IS_LIGHT, defaultLight)
+        val fallbackHex = if (currentIsLight) DEFAULT_LIGHT_BG else DEFAULT_DARK_BG
+        currentBgHex = prefs.getString(KEY_THEME_BG_HEX, fallbackHex) ?: fallbackHex
+    }
+
+    private fun persistAndApplyTheme(isLight: Boolean, bgHex: String?) {
+        val fallbackHex = if (isLight) DEFAULT_LIGHT_BG else DEFAULT_DARK_BG
+        val resolvedHex = sanitizeHexColor(bgHex, fallbackHex)
+        currentIsLight = isLight
+        currentBgHex = resolvedHex
+
+        getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_THEME_IS_LIGHT, isLight)
+            .putString(KEY_THEME_BG_HEX, resolvedHex)
+            .apply()
+
+        val colorInt = safeParseColor(resolvedHex, isLight)
+        applySystemBarAppearance(isLight)
+        window.decorView.setBackgroundColor(colorInt)
+        if (::webView.isInitialized) {
+            webView.setBackgroundColor(colorInt)
+        }
+    }
+
+    private fun applySystemBarAppearance(isLight: Boolean) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = isLight
+        controller.isAppearanceLightNavigationBars = isLight
+    }
+
+    private fun sanitizeHexColor(rawHex: String?, fallback: String): String {
+        val clean = rawHex?.trim().orEmpty()
+        return if (Regex("^#[0-9A-Fa-f]{6}$").matches(clean)) clean else fallback
+    }
+
+    private fun safeParseColor(hex: String, isLight: Boolean): Int {
+        return try {
+            Color.parseColor(hex)
+        } catch (e: Exception) {
+            Color.parseColor(if (isLight) DEFAULT_LIGHT_BG else DEFAULT_DARK_BG)
+        }
+    }
+
+    private fun checkNotificationPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun notifyWebNotificationPermission(granted: Boolean) {
+        if (!::webView.isInitialized || showingErrorPage) return
+        webView.evaluateJavascript(
+            "if(typeof window.__onNativeNotificationPermission==='function'){window.__onNativeNotificationPermission(${if (granted) "true" else "false"});}",
+            null
+        )
+    }
+
+    private fun requestNotificationPermissionIfNeeded(fromUserAction: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = checkNotificationPermission()
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else if (fromUserAction) {
+                notifyWebNotificationPermission(true)
+            }
+        } else if (fromUserAction) {
+            notifyWebNotificationPermission(true)
+        }
     }
 
     private fun showGlassOfflineError(view: WebView?, errorDetail: String) {
         if (showingErrorPage) return
         showingErrorPage = true
+        isMainPageLoaded = false
         view?.stopLoading()
         val html = buildGlassErrorHtml(errorDetail)
         view?.loadDataWithBaseURL(APP_URL, html, "text/html", "UTF-8", null)
@@ -234,125 +492,142 @@ class MainActivity : AppCompatActivity() {
             .replace("<", "&lt;")
             .replace(">", "&gt;")
 
+        val isLight = currentIsLight
+        val bg = if (isLight) "#F3F2EE" else currentBgHex
+        val cardBg = if (isLight) "#FFFFFF" else "#1B222C"
+        val cardBorder = if (isLight) "rgba(24, 24, 27, 0.08)" else "rgba(255, 255, 255, 0.10)"
+        val textMain = if (isLight) "#18181B" else "#F1F5F9"
+        val textMuted = if (isLight) "#71717A" else "#94A3B4"
+        val accent = if (isLight) "#0F766E" else "#4FD1C5"
+        val accentSoft = if (isLight) "rgba(15, 118, 110, 0.10)" else "rgba(79, 209, 197, 0.14)"
+        val accentBorder = if (isLight) "rgba(15, 118, 110, 0.24)" else "rgba(79, 209, 197, 0.30)"
+        val primaryBtnBg = if (isLight) "#18181B" else "#F4F5F7"
+        val primaryBtnText = if (isLight) "#FFFFFF" else "#111317"
+        val secBtnBg = if (isLight) "rgba(24, 24, 27, 0.05)" else "rgba(255, 255, 255, 0.07)"
+        val secBtnBorder = if (isLight) "rgba(24, 24, 27, 0.09)" else "rgba(255, 255, 255, 0.12)"
+        val cardShadow = if (isLight) {
+            "0 14px 36px -14px rgba(24, 24, 27, 0.16)"
+        } else {
+            "0 22px 48px -12px rgba(0, 0, 0, 0.56)"
+        }
+
         return """
             <!DOCTYPE html>
             <html lang="fa" dir="rtl">
             <head>
               <meta charset="UTF-8" />
-              <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-              <title>Daily Flow — عدم اتصال</title>
+              <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+              <title>Daily Flow — حالت آفلاین</title>
               <style>
                 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
                 html, body {
                   margin: 0;
                   padding: 0;
                   width: 100%;
-                  height: 100%;
-                  background: #0b1012;
-                  color: #f4f7f7;
-                  font-family: 'Vazirmatn', 'Tahoma', system-ui, -apple-system, sans-serif;
+                  min-height: 100dvh;
+                  background: $bg;
+                  color: $textMain;
+                  font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
                   display: flex;
                   align-items: center;
                   justify-content: center;
-                  overflow: hidden;
-                }
-                .ambient {
-                  position: fixed;
-                  inset: 0;
-                  pointer-events: none;
-                  background:
-                    radial-gradient(circle at 20% 18%, rgba(127, 213, 216, 0.14) 0%, transparent 45%),
-                    radial-gradient(circle at 82% 80%, rgba(78, 190, 194, 0.10) 0%, transparent 48%);
+                  padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(20px + env(safe-area-inset-bottom, 0px));
+                  overscroll-behavior: none;
                 }
                 .glass-card {
-                  position: relative;
-                  z-index: 2;
-                  width: min(90vw, 370px);
-                  padding: 28px 22px 24px;
-                  border-radius: 28px;
-                  background: linear-gradient(180deg, rgba(23, 32, 35, 0.94) 0%, rgba(15, 21, 23, 0.98) 100%);
-                  border: 1px solid rgba(255, 255, 255, 0.11);
-                  box-shadow: 0 22px 50px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+                  width: min(92vw, 360px);
+                  padding: 26px 20px 22px;
+                  border-radius: 22px;
+                  background: $cardBg;
+                  border: 1px solid $cardBorder;
+                  box-shadow: $cardShadow;
                   text-align: center;
-                  animation: cardIn 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
-                }
-                @keyframes cardIn {
-                  from { opacity: 0; transform: translate3d(0, 16px, 0) scale(0.96); }
-                  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
                 }
                 .icon-wrap {
-                  width: 68px;
-                  height: 68px;
-                  margin: 0 auto 16px;
-                  border-radius: 22px;
-                  background: rgba(127, 213, 216, 0.14);
-                  border: 1px solid rgba(127, 213, 216, 0.34);
+                  width: 56px;
+                  height: 56px;
+                  margin: 0 auto 14px;
+                  border-radius: 16px;
+                  background: $accentSoft;
+                  border: 1px solid $accentBorder;
+                  color: $accent;
                   display: flex;
                   align-items: center;
                   justify-content: center;
-                  font-size: 30px;
-                  box-shadow: 0 10px 26px rgba(127, 213, 216, 0.16);
                 }
                 h1 {
                   margin: 0 0 8px;
-                  font-size: 17px;
-                  font-weight: 800;
-                  color: #ffffff;
+                  font-size: 16px;
+                  font-weight: 700;
+                  color: $textMain;
                 }
                 p {
-                  margin: 0 0 16px;
+                  margin: 0 0 14px;
                   font-size: 12.5px;
-                  line-height: 1.75;
-                  color: #93a3a5;
+                  line-height: 1.7;
+                  color: $textMuted;
                 }
                 .err-pill {
                   display: inline-block;
                   direction: ltr;
-                  font-family: monospace;
+                  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
                   font-size: 10.5px;
-                  color: #7fd5d8;
-                  background: rgba(127, 213, 216, 0.1);
-                  border: 1px solid rgba(127, 213, 216, 0.22);
+                  color: $accent;
+                  background: $accentSoft;
+                  border: 1px solid $accentBorder;
                   padding: 4px 10px;
-                  border-radius: 999px;
+                  border-radius: 10px;
                   margin-bottom: 18px;
+                  max-width: 100%;
+                  overflow: hidden;
+                  text-overflow: ellipsis;
                 }
                 .actions {
                   display: flex;
                   flex-direction: column;
-                  gap: 9px;
+                  gap: 8px;
                 }
                 button {
                   width: 100%;
                   border: none;
-                  border-radius: 16px;
+                  border-radius: 12px;
                   padding: 12px 16px;
                   font-family: inherit;
                   font-size: 13px;
-                  font-weight: 800;
+                  font-weight: 600;
                   cursor: pointer;
-                  transition: transform 0.16s ease, opacity 0.16s ease;
+                  touch-action: manipulation;
+                  user-select: none;
+                  -webkit-user-select: none;
+                  transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1), opacity 120ms ease;
                 }
                 button:active {
-                  transform: scale(0.96);
+                  transform: scale(0.97);
                 }
                 .btn-primary {
-                  background: linear-gradient(135deg, #7fd5d8 0%, #4ebec2 100%);
-                  color: #0b1617;
-                  box-shadow: 0 8px 22px rgba(127, 213, 216, 0.28);
+                  background: $primaryBtnBg;
+                  color: $primaryBtnText;
                 }
                 .btn-secondary {
-                  background: rgba(255, 255, 255, 0.07);
-                  color: #e2e8f0;
-                  border: 1px solid rgba(255, 255, 255, 0.1);
-                  font-weight: 700;
+                  background: $secBtnBg;
+                  color: $textMain;
+                  border: 1px solid $secBtnBorder;
                 }
               </style>
             </head>
             <body>
-              <div class="ambient"></div>
               <div class="glass-card">
-                <div class="icon-wrap">📡</div>
+                <div class="icon-wrap" aria-hidden="true">
+                  <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2 8.82a15 15 0 0 1 4.17-2.65" />
+                    <path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76" />
+                    <path d="M16.85 11.25a10 10 0 0 1 2.22 1.68" />
+                    <path d="M5 12.86a10 10 0 0 1 5.17-2.69" />
+                    <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+                    <path d="M12 20h.01" />
+                    <path d="M2 2l20 20" />
+                  </svg>
+                </div>
                 <h1>اتصال به شبکه برقرار نشد</h1>
                 <p>
                   برای دریافت اولیه یا بررسی نسخه جدید، وضعیت اینترنت یا VPN گوشی را بررسی کنید.
@@ -360,8 +635,8 @@ class MainActivity : AppCompatActivity() {
                 </p>
                 <div class="err-pill">$safeDetail</div>
                 <div class="actions">
-                  <button class="btn-primary" onclick="retryLoad()">🔄 تلاش مجدد</button>
-                  <button class="btn-secondary" onclick="tryOfflineCache()">⚡ تلاش برای ورود آفلاین</button>
+                  <button class="btn-primary" onclick="retryLoad()">تلاش مجدد</button>
+                  <button class="btn-secondary" onclick="tryOfflineCache()">ورود از حافظه آفلاین</button>
                 </div>
               </div>
               <script>
@@ -385,25 +660,14 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-    }
-
     inner class NativeBridge {
         @JavascriptInterface
         fun reloadApp() {
             runOnUiThread {
                 showingErrorPage = false
+                forceOfflineCacheLoad = false
                 clearHistoryOnNextLoad = true
-                webView.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                webView.settings.cacheMode = resolveSmartCacheMode()
                 webView.loadUrl(APP_URL)
             }
         }
@@ -412,6 +676,7 @@ class MainActivity : AppCompatActivity() {
         fun loadOfflineCache() {
             runOnUiThread {
                 showingErrorPage = false
+                forceOfflineCacheLoad = true
                 clearHistoryOnNextLoad = true
                 webView.settings.cacheMode = WebSettings.LOAD_CACHE_ONLY
                 webView.loadUrl(APP_URL)
@@ -430,12 +695,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setSystemBarTheme(isLight: Boolean) {
             runOnUiThread {
-                val controller = WindowInsetsControllerCompat(window, window.decorView)
-                controller.isAppearanceLightStatusBars = isLight
-                controller.isAppearanceLightNavigationBars = isLight
-                webView.setBackgroundColor(
-                    Color.parseColor(if (isLight) "#eef3f5" else "#0b1012")
-                )
+                persistAndApplyTheme(isLight, null)
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemBarThemeWithColor(isLight: Boolean, bgHex: String) {
+            runOnUiThread {
+                persistAndApplyTheme(isLight, bgHex)
             }
         }
 
@@ -455,20 +722,13 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun hasNotificationPermission(): Boolean {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(
-                    this@MainActivity,
-                    Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true
-            }
+            return checkNotificationPermission()
         }
 
         @JavascriptInterface
         fun requestNotificationPermission() {
             runOnUiThread {
-                requestNotificationPermissionIfNeeded()
+                requestNotificationPermissionIfNeeded(fromUserAction = true)
             }
         }
 
