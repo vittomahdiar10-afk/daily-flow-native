@@ -28,23 +28,39 @@ jobs:
           echo "android.useAndroidX=true" > gradle.properties
           echo "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8" >> gradle.properties
 
-      - name: Generate Release Keystore
+      - name: Prepare Release Keystore (Permanent Secret or Fallback)
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          keytool -genkeypair -v \
-            -keystore app/release.keystore \
-            -alias dailyflow \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass dailyflow2026 \
-            -keypass dailyflow2026 \
-            -dname "CN=Daily Flow, OU=Mobile, O=Daily Flow, L=Tehran, ST=Tehran, C=IR"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "Using permanent release keystore from GitHub Secrets."
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > app/release.keystore
+          else
+            echo "::warning::RELEASE_KEYSTORE_BASE64 secret is not set! Generating an ephemeral keystore (future updates will require uninstalling unless you save a permanent keystore secret)."
+            keytool -genkeypair -v \
+              -keystore app/release.keystore \
+              -alias "${KEY_ALIAS:-dailyflow}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "${KEYSTORE_PASSWORD:-dailyflow2026}" \
+              -keypass "${KEY_PASSWORD:-dailyflow2026}" \
+              -dname "CN=Daily Flow, OU=Mobile, O=Daily Flow, L=Tehran, ST=Tehran, C=IR"
+          fi
 
       - name: Build Signed Release APK
+        env:
+          APK_VERSION_CODE: ${{ github.run_number }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Daily-Flow-EdgeToEdge-APK
+          name: Daily-Flow-v2.0.0-EdgeToEdge-APK
           path: app/build/outputs/apk/release/app-release.apk
